@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <title>Soft Canvas — Magic Paint</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+
+  <div id="ui" aria-label="Controls">
+    <div id="colorDot" aria-hidden="true"></div>
+    <button id="playBtn" aria-label="Pause particles">&#9646;&#9646;</button>
+    <button id="clearBtn" aria-label="Clear canvas">Clear</button>
+    <span id="statusLabel" aria-live="polite">playing</span>
+  </div>
+
+  <script src="particles.js"></script>
+</body>
+</html>
