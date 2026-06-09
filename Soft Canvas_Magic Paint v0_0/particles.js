@@ -47,7 +47,7 @@ let colorIndex = 0;   // which color slot is currently active
 let paused    = false;
 let particles = [];
 
-// Map of pointerId → { x, y, hue }  for every active touch/pointer
+// Map of pointerId → { x, y, hue, pressure, lastEmitX, lastEmitY }
 const activePointers = {};
 
 
@@ -55,20 +55,23 @@ const activePointers = {};
 /**
  * Spawn one star particle at (x, y) using the given hue.
  */
-function createParticle(x, y, hue) {
-  const speed = 1.2 + Math.random() * 2.2;
+function createParticle(x, y, hue, pressure = 0) {
+  const speed = (1.2 + Math.random() * 2.2) * 0.7;
   const angle = Math.random() * Math.PI * 2;
+
+  const basePressure = Math.max(0, Math.min(1, pressure));
+  const size = 8 + basePressure * 192;   // 0 → 8 px, 1 → 200 px
 
   return {
     x, y,
     vx:       Math.cos(angle) * speed,
     vy:       Math.sin(angle) * speed - 0.5,  // slight upward bias
     hue,
-    size:     6 + Math.random() * 10,
+    size,
     life:     1.0,                             // 1.0 = fully alive
-    decay:    0.012 + Math.random() * 0.018,  // fade rate per frame
+    decay:    (0.3 + Math.random() * 0.06) / size,  // larger stars fade slower (size=100 → ~5 s at 60 fps)
     rotation: Math.random() * Math.PI * 2,
-    spin:     (Math.random() - 0.5) * 0.15,
+    spin:     (Math.random() - 0.5) * 0.045,
     frozen:   false,                           // true while paused
   };
 }
@@ -79,16 +82,24 @@ function createParticle(x, y, hue) {
  * Emit a small burst of stars for the pointer identified by id.
  * Called both on pointerdown and on the continuous emit interval.
  */
+const MOVE_THRESHOLD = 16;  // px — must move this far before emitting again
+
 function emitForPointer(id) {
   const ptr = activePointers[id];
   if (!ptr) return;
 
+  const dx = ptr.x - ptr.lastEmitX;
+  const dy = ptr.y - ptr.lastEmitY;
+  if (dx * dx + dy * dy < MOVE_THRESHOLD * MOVE_THRESHOLD) return;
+
+  ptr.lastEmitX = ptr.x;
+  ptr.lastEmitY = ptr.y;
+
   const count = 2 + Math.floor(Math.random() * 2);   // 2–3 stars per tick
   for (let i = 0; i < count; i++) {
-    // Small jitter so the burst doesn't stack on a single pixel
     const jx = ptr.x + (Math.random() - 0.5) * 8;
     const jy = ptr.y + (Math.random() - 0.5) * 8;
-    particles.push(createParticle(jx, jy, ptr.hue));
+    particles.push(createParticle(jx, jy, ptr.hue, ptr.pressure));
   }
 }
 
@@ -182,7 +193,10 @@ canvas.addEventListener('pointerdown', (e) => {
   const pos = pointerPos(e);
   const hue = COLORS[colorIndex].hue;
 
-  activePointers[e.pointerId] = { x: pos.x, y: pos.y, hue };
+  // Randomise pressure for mouse input so size varies each click (testing aid)
+  const pressure = e.pointerType === 'mouse' ? Math.random() : e.pressure;
+  activePointers[e.pointerId] = { x: pos.x, y: pos.y, hue, pressure, pointerType: e.pointerType,
+                                   lastEmitX: pos.x - MOVE_THRESHOLD, lastEmitY: pos.y };
   updateColorDot(hue);
   emitForPointer(e.pointerId);
 });
@@ -194,6 +208,7 @@ canvas.addEventListener('pointermove', (e) => {
   const pos = pointerPos(e);
   activePointers[e.pointerId].x = pos.x;
   activePointers[e.pointerId].y = pos.y;
+  activePointers[e.pointerId].pressure = e.pressure;
   // Continuous emission is handled by emitInterval above;
   // no need to emit here too (avoids double-rate on fast moves).
 });
