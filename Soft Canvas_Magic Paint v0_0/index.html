@@ -11,13 +11,32 @@
 <body>
   <canvas id="canvas"></canvas>
 
+  <!-- Mode switcher — centered, shown only when canvas is empty -->
+  <div id="modeSwitcher" aria-label="Choose paint mode">
+    <span class="mode-label">choose your magic</span>
+    <div class="mode-buttons"></div>
+  </div>
+
+  <!-- Bottom control bar -->
   <div id="ui" aria-label="Controls">
-    <div id="colorDot" aria-hidden="true"></div>
-    <button id="playBtn" aria-label="Pause particles">&#9646;&#9646;</button>
+    <button id="playBtn" aria-label="Pause">&#9646;&#9646;</button>
     <button id="clearBtn" aria-label="Clear canvas">Clear</button>
     <span id="statusLabel" aria-live="polite">playing</span>
   </div>
 
+  <script>
+    // Set canvas pixel dimensions to match the display size.
+    // Must run before any effect script so coordinate mapping is correct from the start.
+    (function () {
+      var c = document.getElementById('canvas');
+      function resize() { c.width = window.innerWidth; c.height = window.innerHeight; }
+      resize();
+      window.addEventListener('resize', resize);
+    })();
+  </script>
   <script src="particles.js"></script>
+  <script src="neon.js"></script>
+  <script src="ink.js"></script>
+  <script src="mode.js"></script>
 </body>
 </html>
