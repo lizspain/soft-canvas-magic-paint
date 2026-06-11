@@ -94,6 +94,12 @@ html, body {
   min-width: 48px;
 }
 
+/* Hide pause button in ink/marbling mode — ink is permanent, pause has no meaning */
+body[data-mode="ink"] #playBtn,
+body[data-mode="ink"] #statusLabel {
+  display: none;
+}
+
 /* ---- Mode switcher ---- */
 #modeSwitcher {
   position: fixed;

@@ -61,6 +61,9 @@ function setMode(id) {
   currentEffect = mode.effect();
   currentEffect.start();
 
+  // Body attribute drives mode-specific CSS (e.g. hides pause button in ink mode)
+  document.body.dataset.mode = id;
+
   updateButtons(id);
   // Don't hide the switcher here — user can still change their mind.
   // The switcher dismisses when they tap outside the card or start drawing.

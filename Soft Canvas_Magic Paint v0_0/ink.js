@@ -1,226 +1,429 @@
 /* ============================================================
    Soft Canvas — Magic Paint v0.0
-   ink.js  —  Ink in Milk effect
+   ink.js  —  Ebru (paper marbling) simulation
    ============================================================
-   Exports window.InkEffect = { start, stop, isEmpty }
+   Exports window.InkEffect = { start, stop, isEmpty, clearInk }
+
+   SIMULATION APPROACH — velocity field + semi-Lagrangian advection:
+     • velX / velY  — Float32Array grids, 1 cell per CELL px
+     • inkCanvas    — full-res permanent ink layer
+     • advCanvas    — half-res scratch buffer for advection
+
+   NOTE: Advection runs at HALF resolution (advCanvas) so the inner
+   pixel loop stays under ~10 ms on mid-range devices. The 2× upscale
+   back to full-res naturally smooths the fluid motion — no extra blur
+   pass needed. Advection is skipped entirely when max velocity falls
+   below VEL_THRESHOLD (which happens ~0.5 s after each interaction).
+
+   TAP  (< TAP_THRESHOLD px movement):
+     – Inject outward radial velocity burst into the field so existing
+       ink is pushed away before the new drop colour arrives.
+     – Queue an animated bloom that grows over BLOOM_DURATION ms, then
+       bakes permanently into inkCanvas.
+     – Drop radius scales 30–60 px with hold duration.
+
+   DRAG (≥ TAP_THRESHOLD px movement):
+     – Inject directional gaussian velocity into the field only.
+     – Does NOT add colour — moves what is already there.
+
+   COLOUR CYCLE: red → orange → yellow → green → blue → purple,
+   advances when all fingers lift, resets on mode switch.
+   Ink is permanent — no fade. clearInk() wipes everything.
    ============================================================ */
 
 'use strict';
 
 (function () {
 
-// ── Shared DOM ────────────────────────────────────────────────
+// ── DOM ───────────────────────────────────────────────────────
 const canvas      = document.getElementById('canvas');
 const ctx         = canvas.getContext('2d');
-const playBtn     = document.getElementById('playBtn');
 const clearBtn    = document.getElementById('clearBtn');
 const statusLabel = document.getElementById('statusLabel');
 
-// ── Color palette ─────────────────────────────────────────────
+// ── Colour palette ────────────────────────────────────────────
 const COLORS = [
-  { name: 'red',    hue: 0   },
-  { name: 'orange', hue: 28  },
-  { name: 'yellow', hue: 54  },
-  { name: 'green',  hue: 130 },
-  { name: 'blue',   hue: 220 },
-  { name: 'purple', hue: 280 },
+  { hue: 0   },   // red
+  { hue: 28  },   // orange
+  { hue: 54  },   // yellow
+  { hue: 130 },   // green
+  { hue: 220 },   // blue
+  { hue: 280 },   // purple
 ];
 
+// ── Constants ─────────────────────────────────────────────────
+const CELL           = 8;      // px per velocity-grid cell
+const TAP_THRESHOLD  = 8;      // px — beyond this, treat as drag
+const DROP_MIN_R     = 30;     // px minimum bloom radius
+const DROP_MAX_R     = 60;     // px maximum bloom radius (full hold)
+const DROP_HOLD_MS   = 1200;   // ms to reach DROP_MAX_R
+const BLOOM_DURATION = 400;    // ms for bloom grow animation
+const DROP_VEL_STR   = 14;     // outward velocity magnitude on drop
+const DRAG_SIGMA_PX  = 60;     // gaussian sigma for drag influence
+const DRAG_VEL_MAX   = 14;     // max injected drag velocity per frame
+const VEL_DECAY      = 0.92;   // velocity multiplier per frame
+const VEL_THRESHOLD  = 0.05;   // skip advection below this max velocity
+const MILK_BG        = '#edf2fb';
+
+// ── Offscreen buffers ──────────────────────────────────────────
+const inkCanvas = document.createElement('canvas');
+const inkCtx    = inkCanvas.getContext('2d', { willReadFrequently: true });
+
+// Half-res advection scratch canvas (see file header)
+const advCanvas = document.createElement('canvas');
+const advCtx    = advCanvas.getContext('2d', { willReadFrequently: true });
+
+// ── Velocity field ────────────────────────────────────────────
+let velW = 1, velH = 1;
+let velX = new Float32Array(1);
+let velY = new Float32Array(1);
+
+function initVelField() {
+  velW = Math.ceil(canvas.width  / CELL);
+  velH = Math.ceil(canvas.height / CELL);
+  velX = new Float32Array(velW * velH);
+  velY = new Float32Array(velW * velH);
+}
+
 // ── Effect state ──────────────────────────────────────────────
-let colorIndex     = 0;
-let paused         = false;
-let inkDrops       = [];
-let rafId          = null;
-let emitIntervalId = null;
+let colorIndex = 0;
+let rafId      = null;
+let hasInk     = false;
+let anyVel     = false;
 
-// Map of pointerId → { x, y, lastX, lastY, lastEmitX, lastEmitY, hue }
-const activePointers = {};
+// Animated blooms: { x, y, hue, maxRadius, startMs }
+const blooms = [];
 
-// ── InkDrop factory ───────────────────────────────────────────
-const MOVE_THRESHOLD = 12;
+// Active pointers: { x, y, startX, startY, prevX, prevY,
+//                    downMs, distFromStart, isDrag, hue }
+const ptrs = {};
 
-function createInkDrop(ox, oy, hue, speed) {
-  const energy    = Math.min(speed / 8, 1);
-  const blobCount = Math.round(8 + energy * 4);
-  const lifetime  = 240 + Math.random() * 120;   // frames (4–6 s at 60 fps)
-  const maxRadius = 12 + energy * 28;
-  const decay     = 1 / lifetime;
+// ── Buffer resize (preserves ink across canvas resize) ─────────
+function resizeBuffers() {
+  const tmp = document.createElement('canvas');
+  tmp.width  = inkCanvas.width  || 1;
+  tmp.height = inkCanvas.height || 1;
+  tmp.getContext('2d').drawImage(inkCanvas, 0, 0);
 
-  const blobs = [];
-  for (let i = 0; i < blobCount; i++) {
-    const angle       = Math.random() * Math.PI * 2;
-    const startDist   = Math.random() * maxRadius * 0.3;
-    const startRadius = 4 + Math.random() * 4;
-    const endRadius   = maxRadius * (0.5 + Math.random() * 0.5);
+  inkCanvas.width  = canvas.width;
+  inkCanvas.height = canvas.height;
+  advCanvas.width  = Math.max(1, Math.ceil(canvas.width  / 2));
+  advCanvas.height = Math.max(1, Math.ceil(canvas.height / 2));
 
-    blobs.push({
-      x:            ox + Math.cos(angle) * startDist,
-      y:            oy + Math.sin(angle) * startDist,
-      vx:           Math.cos(angle) * (maxRadius * 0.5) / lifetime + (Math.random() - 0.5) * 0.3,
-      vy:           Math.sin(angle) * (maxRadius * 0.5) / lifetime + (Math.random() - 0.5) * 0.3,
-      radius:       startRadius,
-      radiusGrowth: (endRadius - startRadius) / lifetime,
-      life:         1.0,
-    });
+  if (hasInk) inkCtx.drawImage(tmp, 0, 0);
+  initVelField();
+}
+
+// ── Velocity grid: bilinear sample ────────────────────────────
+function sampleVel(field, gx, gy) {
+  const x0 = Math.floor(gx), y0 = Math.floor(gy);
+  const x1 = x0 + 1,         y1 = y0 + 1;
+  const tx  = gx - x0,       ty = gy - y0;
+
+  function get(x, y) {
+    if (x < 0 || x >= velW || y < 0 || y >= velH) return 0;
+    return field[y * velW + x];
   }
 
-  return { hue, blobs, decay };
+  return get(x0,y0)*(1-tx)*(1-ty) + get(x1,y0)*tx*(1-ty)
+       + get(x0,y1)*(1-tx)*ty     + get(x1,y1)*tx*ty;
 }
+
+// ── Velocity injection: tap drop ──────────────────────────────
+function injectDropVelocity(cx, cy, radius) {
+  const r = radius + 20;
+  for (let gy = 0; gy < velH; gy++) {
+    for (let gx = 0; gx < velW; gx++) {
+      const wx = gx * CELL + CELL * 0.5;
+      const wy = gy * CELL + CELL * 0.5;
+      const dx = wx - cx, dy = wy - cy;
+      const d  = Math.sqrt(dx * dx + dy * dy);
+      if (d < 1 || d > r) continue;
+      const t   = 1 - d / r;
+      const mag = DROP_VEL_STR * t * t;
+      velX[gy * velW + gx] += (dx / d) * mag;
+      velY[gy * velW + gx] += (dy / d) * mag;
+    }
+  }
+  anyVel = true;
+}
+
+// ── Velocity injection: drag stylus (gaussian corridor) ───────
+function injectDragVelocity(fromX, fromY, toX, toY, speed) {
+  const dx  = toX - fromX, dy = toY - fromY;
+  const len = Math.sqrt(dx * dx + dy * dy);
+  if (len < 0.5) return;
+
+  const dirX  = dx / len, dirY = dy / len;
+  const str   = Math.min(speed * 0.6, DRAG_VEL_MAX);
+  const sigSq = DRAG_SIGMA_PX * DRAG_SIGMA_PX * 2;
+  const pad   = Math.ceil(DRAG_SIGMA_PX * 3 / CELL);
+
+  const gxMin = Math.max(0,        Math.floor(Math.min(fromX, toX) / CELL) - pad);
+  const gyMin = Math.max(0,        Math.floor(Math.min(fromY, toY) / CELL) - pad);
+  const gxMax = Math.min(velW - 1, Math.ceil(Math.max(fromX, toX)  / CELL) + pad);
+  const gyMax = Math.min(velH - 1, Math.ceil(Math.max(fromY, toY)  / CELL) + pad);
+
+  for (let gy = gyMin; gy <= gyMax; gy++) {
+    for (let gx = gxMin; gx <= gxMax; gx++) {
+      const wx   = gx * CELL + CELL * 0.5;
+      const wy   = gy * CELL + CELL * 0.5;
+      const relX = wx - fromX, relY = wy - fromY;
+      const along = relX * dirX + relY * dirY;
+      const perpX = relX - along * dirX;
+      const perpY = relY - along * dirY;
+      const perpD = Math.sqrt(perpX * perpX + perpY * perpY);
+
+      if (along < -DRAG_SIGMA_PX || along > len + DRAG_SIGMA_PX) continue;
+
+      const w = Math.exp(-(perpD * perpD) / sigSq);
+      if (w < 0.01) continue;
+
+      velX[gy * velW + gx] += dirX * str * w;
+      velY[gy * velW + gx] += dirY * str * w;
+    }
+  }
+  anyVel = true;
+}
+
+// ── Semi-Lagrangian advection at half resolution ───────────────
+// (See file header for performance rationale.)
+function advectInk() {
+  const hw = advCanvas.width;
+  const hh = advCanvas.height;
+
+  // Downsample inkCanvas → advCanvas (half-res)
+  advCtx.clearRect(0, 0, hw, hh);
+  advCtx.drawImage(inkCanvas, 0, 0, hw, hh);
+
+  const img = advCtx.getImageData(0, 0, hw, hh);
+  const src = img.data;
+  const dst = new Uint8ClampedArray(src.length);
+
+  for (let hy = 0; hy < hh; hy++) {
+    for (let hx = 0; hx < hw; hx++) {
+      // Map half-res → full-res → velocity grid
+      const fx = hx * 2 + 1;
+      const fy = hy * 2 + 1;
+      const vx = sampleVel(velX, fx / CELL, fy / CELL);
+      const vy = sampleVel(velY, fx / CELL, fy / CELL);
+
+      // Backward trace in half-res space (nearest-neighbour)
+      const sx = Math.round(hx - vx * 0.5);
+      const sy = Math.round(hy - vy * 0.5);
+
+      const dstI = (hy * hw + hx) * 4;
+      if (sx >= 0 && sx < hw && sy >= 0 && sy < hh) {
+        const srcI  = (sy * hw + sx) * 4;
+        dst[dstI]   = src[srcI];
+        dst[dstI+1] = src[srcI+1];
+        dst[dstI+2] = src[srcI+2];
+        dst[dstI+3] = src[srcI+3];
+      }
+    }
+  }
+
+  // Write result → scale back up to full inkCanvas
+  advCtx.putImageData(new ImageData(dst, hw, hh), 0, 0);
+  inkCtx.clearRect(0, 0, canvas.width, canvas.height);
+  inkCtx.drawImage(advCanvas, 0, 0, canvas.width, canvas.height);
+}
+
+// ── Three-zone bloom gradient ─────────────────────────────────
+// Zone 1 — Dense core:      0 – 30% radius, opacity 0.88-0.95
+// Zone 2 — Diffuse ring:   30 – 75% radius, opacity 0.18-0.28
+// Zone 3 — Feathered edge: 75 – 100% radius, fades to 0
+function paintBloom(targetCtx, x, y, hue, radius) {
+  if (radius < 1) return;
+  const g = targetCtx.createRadialGradient(x, y, 0, x, y, radius);
+
+  g.addColorStop(0.00, `hsla(${hue}, 100%, 33%, 0.95)`); // Zone 1 centre
+  g.addColorStop(0.28, `hsla(${hue}, 100%, 37%, 0.88)`); // Zone 1 edge
+  g.addColorStop(0.30, `hsla(${hue},  95%, 52%, 0.28)`); // ← sharp break
+  g.addColorStop(0.52, `hsla(${hue},  90%, 55%, 0.22)`); // Zone 2 mid
+  g.addColorStop(0.75, `hsla(${hue},  85%, 58%, 0.18)`); // Zone 2 outer
+  g.addColorStop(0.85, `hsla(${hue},  80%, 62%, 0.09)`); // Zone 3 start
+  g.addColorStop(1.00, `hsla(${hue},  80%, 65%, 0.00)`); // Zone 3 edge
+
+  targetCtx.save();
+  targetCtx.fillStyle = g;
+  targetCtx.beginPath();
+  targetCtx.arc(x, y, radius, 0, Math.PI * 2);
+  targetCtx.fill();
+  targetCtx.restore();
+}
+
+function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
 
 // ── Render loop ───────────────────────────────────────────────
 function tick() {
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const now = performance.now();
 
-  const alive = [];
-  for (const drop of inkDrops) {
-    let anyAlive = false;
-    for (const b of drop.blobs) {
-      if (!paused) {
-        b.x      += b.vx;
-        b.y      += b.vy;
-        b.radius += b.radiusGrowth;
-        b.life   -= drop.decay;
-      }
-      if (b.life <= 0) continue;
-      anyAlive = true;
-
-      const alpha = b.life * b.life * 0.75;
-      ctx.save();
-      ctx.shadowColor = `hsl(${drop.hue}, 80%, 35%)`;
-      ctx.shadowBlur  = 22;
-      ctx.globalAlpha = alpha;
-      ctx.fillStyle   = `hsl(${drop.hue}, 75%, 40%)`;
-      ctx.beginPath();
-      ctx.arc(b.x, b.y, Math.max(0, b.radius), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+  // 1 — Decay velocity; advect only if significant velocity remains
+  if (anyVel) {
+    let maxV = 0;
+    for (let i = 0; i < velX.length; i++) {
+      velX[i] *= VEL_DECAY;
+      velY[i] *= VEL_DECAY;
+      const ax = Math.abs(velX[i]), ay = Math.abs(velY[i]);
+      if (ax > maxV) maxV = ax;
+      if (ay > maxV) maxV = ay;
     }
-    if (anyAlive) alive.push(drop);
+    if (maxV > VEL_THRESHOLD) {
+      advectInk();
+    } else {
+      anyVel = false;
+    }
   }
-  inkDrops = alive;
+
+  // 2 — Composite: milk background then permanent ink
+  ctx.fillStyle = MILK_BG;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (hasInk) ctx.drawImage(inkCanvas, 0, 0);
+
+  // 3 — Animate active blooms; bake when complete
+  let bi = 0;
+  while (bi < blooms.length) {
+    const b = blooms[bi];
+    const t = Math.min(1, (now - b.startMs) / BLOOM_DURATION);
+    const r = DROP_MIN_R + (b.maxRadius - DROP_MIN_R) * easeOutCubic(t);
+
+    if (t >= 1) {
+      // Bake final bloom permanently into inkCanvas
+      paintBloom(inkCtx, b.x, b.y, b.hue, b.maxRadius);
+      hasInk = true;
+      blooms.splice(bi, 1);
+      // Do not increment bi — next item shifts into this index
+    } else {
+      // Draw growing bloom on main canvas (not yet permanent)
+      paintBloom(ctx, b.x, b.y, b.hue, r);
+      bi++;
+    }
+  }
 
   rafId = requestAnimationFrame(tick);
 }
 
-// ── Pointer handlers ──────────────────────────────────────────
+// ── Pointer events ─────────────────────────────────────────────
+function pointerPos(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+}
+
 function onPointerDown(e) {
   e.preventDefault();
-  canvas.setPointerCapture(e.pointerId);
-  const r   = canvas.getBoundingClientRect();
-  const x   = e.clientX - r.left;
-  const y   = e.clientY - r.top;
+  try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+  const p   = pointerPos(e);
   const hue = COLORS[colorIndex].hue;
-
-  activePointers[e.pointerId] = {
-    x, y, lastX: x, lastY: y, lastEmitX: x, lastEmitY: y, hue,
+  ptrs[e.pointerId] = {
+    x: p.x, y: p.y,
+    startX: p.x, startY: p.y,
+    prevX: p.x, prevY: p.y,
+    downMs: performance.now(),
+    distFromStart: 0,
+    isDrag: false,
+    hue,
   };
-
-  inkDrops.push(createInkDrop(x, y, hue, 0));
 }
 
 function onPointerMove(e) {
   e.preventDefault();
-  const ptr = activePointers[e.pointerId];
+  const ptr = ptrs[e.pointerId];
   if (!ptr) return;
-  const r  = canvas.getBoundingClientRect();
-  ptr.lastX = ptr.x;
-  ptr.lastY = ptr.y;
-  ptr.x     = e.clientX - r.left;
-  ptr.y     = e.clientY - r.top;
+
+  const p   = pointerPos(e);
+  const dx  = p.x - ptr.startX;
+  const dy  = p.y - ptr.startY;
+  ptr.distFromStart = Math.sqrt(dx * dx + dy * dy);
+  if (ptr.distFromStart >= TAP_THRESHOLD) ptr.isDrag = true;
+
+  if (ptr.isDrag) {
+    const segDX = p.x - ptr.x, segDY = p.y - ptr.y;
+    const speed = Math.sqrt(segDX * segDX + segDY * segDY);
+    injectDragVelocity(ptr.x, ptr.y, p.x, p.y, speed);
+  }
+
+  ptr.prevX = ptr.x;
+  ptr.prevY = ptr.y;
+  ptr.x     = p.x;
+  ptr.y     = p.y;
 }
 
 function onPointerUp(e) {
   e.preventDefault();
-  delete activePointers[e.pointerId];
-  if (Object.keys(activePointers).length === 0) {
+  const ptr = ptrs[e.pointerId];
+  if (ptr && !ptr.isDrag) {
+    // Tap: radius grows with hold duration
+    const holdMs    = performance.now() - ptr.downMs;
+    const t         = Math.min(1, holdMs / DROP_HOLD_MS);
+    const maxRadius = DROP_MIN_R + (DROP_MAX_R - DROP_MIN_R) * t;
+
+    // Inject velocity first so existing ink begins moving before the bloom bakes
+    injectDropVelocity(ptr.x, ptr.y, maxRadius);
+    blooms.push({ x: ptr.x, y: ptr.y, hue: ptr.hue, maxRadius, startMs: performance.now() });
+  }
+  delete ptrs[e.pointerId];
+
+  if (Object.keys(ptrs).length === 0) {
     colorIndex = (colorIndex + 1) % COLORS.length;
-
   }
 }
 
-function onPointerCancel(e) {
-  delete activePointers[e.pointerId];
-}
+function onPointerCancel(e) { delete ptrs[e.pointerId]; }
 
-// ── UI handlers ───────────────────────────────────────────────
-function onPlayBtn() {
-  paused = !paused;
-  if (paused) {
-    playBtn.textContent = '▶';
-    playBtn.setAttribute('aria-label', 'Play');
-    statusLabel.textContent = 'paused';
-  } else {
-    playBtn.innerHTML = '&#9646;&#9646;';
-    playBtn.setAttribute('aria-label', 'Pause');
-    statusLabel.textContent = 'playing';
-  }
+// ── Clear ─────────────────────────────────────────────────────
+function clearInk() {
+  inkCtx.clearRect(0, 0, inkCanvas.width, inkCanvas.height);
+  velX.fill(0);
+  velY.fill(0);
+  blooms.length = 0;
+  hasInk = false;
+  anyVel = false;
 }
 
 function onClearBtn() {
-  inkDrops = [];
+  clearInk();
+  for (const id in ptrs) delete ptrs[id];
 }
 
 // ── Public API ────────────────────────────────────────────────
 function start() {
   colorIndex = 0;
-  paused     = false;
-  inkDrops   = [];
-  for (const id in activePointers) delete activePointers[id];
+  for (const id in ptrs) delete ptrs[id];
+  blooms.length = 0;
+
+  resizeBuffers();
+  clearInk();
 
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (statusLabel) statusLabel.textContent = 'drawing';
 
-  playBtn.innerHTML = '&#9646;&#9646;';
-  playBtn.setAttribute('aria-label', 'Pause');
-  statusLabel.textContent = 'playing';
   canvas.addEventListener('pointerdown',   onPointerDown);
   canvas.addEventListener('pointermove',   onPointerMove);
   canvas.addEventListener('pointerup',     onPointerUp);
   canvas.addEventListener('pointercancel', onPointerCancel);
-  playBtn.addEventListener('click', onPlayBtn);
   clearBtn.addEventListener('click', onClearBtn);
-
-  emitIntervalId = setInterval(() => {
-    for (const id in activePointers) {
-      const ptr = activePointers[id];
-      const dx  = ptr.x - ptr.lastEmitX;
-      const dy  = ptr.y - ptr.lastEmitY;
-      if (dx * dx + dy * dy < MOVE_THRESHOLD * MOVE_THRESHOLD) continue;
-      const speed = Math.sqrt(
-        (ptr.x - ptr.lastX) ** 2 + (ptr.y - ptr.lastY) ** 2
-      );
-      inkDrops.push(createInkDrop(ptr.x, ptr.y, ptr.hue, speed));
-      ptr.lastEmitX = ptr.x;
-      ptr.lastEmitY = ptr.y;
-    }
-  }, 40);
 
   rafId = requestAnimationFrame(tick);
 }
 
 function stop() {
   cancelAnimationFrame(rafId);
-  clearInterval(emitIntervalId);
   rafId = null;
-  emitIntervalId = null;
 
   canvas.removeEventListener('pointerdown',   onPointerDown);
   canvas.removeEventListener('pointermove',   onPointerMove);
   canvas.removeEventListener('pointerup',     onPointerUp);
   canvas.removeEventListener('pointercancel', onPointerCancel);
-  playBtn.removeEventListener('click', onPlayBtn);
   clearBtn.removeEventListener('click', onClearBtn);
 
-  paused   = false;
-  inkDrops = [];
-  for (const id in activePointers) delete activePointers[id];
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 }
 
 function isEmpty() {
-  return inkDrops.length === 0 && Object.keys(activePointers).length === 0;
+  return !hasInk && blooms.length === 0 && Object.keys(ptrs).length === 0;
 }
 
-window.InkEffect = { start, stop, isEmpty };
+window.InkEffect = { start, stop, isEmpty, clearInk };
 
 })();
