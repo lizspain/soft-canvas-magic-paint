@@ -67,8 +67,7 @@ const DROP_MIN_R     = 30;     // px minimum bloom radius
 const DROP_MAX_R     = 60;     // px maximum bloom radius (full hold)
 const DROP_HOLD_MS   = 1200;   // ms to reach DROP_MAX_R
 const BLOOM_DURATION = 800;    // ms for bloom grow animation
-const GROWTH_RANGE   = 150;    // max additional px of radius over lifetime
-const GROWTH_TAU     = 10000;  // ms — time constant for asymptotic growth
+const GROWTH_RATE    = 3;      // px/s — unbounded linear growth after bloom
 const BAKE_RANGE     = 120;    // px — bake living drops within this extra radius of new tap
 const BAKE_ZONE_TTL  = 1400;   // ms — how long a baked zone stays permeable to advection
 const DROP_VEL_STR   = 20;     // outward velocity magnitude on drop/tap
@@ -121,7 +120,7 @@ const ptrs = {};
 // ── Growth function ───────────────────────────────────────────
 function growthRadius(drop, now) {
   const age = now - drop.growthStartMs;
-  return drop.initialRadius + GROWTH_RANGE * (1 - Math.exp(-age / GROWTH_TAU));
+  return drop.initialRadius + GROWTH_RATE * age / 1000;
 }
 
 // ── Buffer resize (preserves ink across canvas resize) ─────────
@@ -316,11 +315,11 @@ function paintBloom(targetCtx, x, y, hue, radius) {
 
   g.addColorStop(0.00, `hsla(${hue}, 100%, 33%, 0.95)`); // Zone 1 centre
   g.addColorStop(0.28, `hsla(${hue}, 100%, 37%, 0.88)`); // Zone 1 edge
-  g.addColorStop(0.30, `hsla(${hue},  95%, 52%, 0.28)`); // ← sharp break
-  g.addColorStop(0.52, `hsla(${hue},  90%, 55%, 0.22)`); // Zone 2 mid
-  g.addColorStop(0.75, `hsla(${hue},  85%, 58%, 0.18)`); // Zone 2 outer
-  g.addColorStop(0.85, `hsla(${hue},  80%, 62%, 0.09)`); // Zone 3 start
-  g.addColorStop(1.00, `hsla(${hue},  80%, 65%, 0.00)`); // Zone 3 edge
+  g.addColorStop(0.30, `hsla(${hue}, 100%, 42%, 0.28)`); // ← sharp break
+  g.addColorStop(0.52, `hsla(${hue}, 100%, 45%, 0.20)`); // Zone 2 mid
+  g.addColorStop(0.75, `hsla(${hue}, 100%, 48%, 0.14)`); // Zone 2 outer
+  g.addColorStop(0.88, `hsla(${hue}, 100%, 50%, 0.06)`); // Zone 3 start
+  g.addColorStop(1.00, `hsla(${hue}, 100%, 50%, 0.00)`); // Zone 3 edge
 
   targetCtx.save();
   targetCtx.fillStyle = g;
