@@ -57,7 +57,7 @@ const TAP_THRESHOLD  = 8;      // px — beyond this, treat as drag
 const DROP_MIN_R     = 30;     // px minimum bloom radius
 const DROP_MAX_R     = 60;     // px maximum bloom radius (full hold)
 const DROP_HOLD_MS   = 1200;   // ms to reach DROP_MAX_R
-const BLOOM_DURATION = 400;    // ms for bloom grow animation
+const BLOOM_DURATION = 800;    // ms for bloom grow animation
 const DROP_VEL_STR   = 14;     // outward velocity magnitude on drop
 const DRAG_SIGMA_PX  = 60;     // gaussian sigma for drag influence
 const DRAG_VEL_MAX   = 14;     // max injected drag velocity per frame
@@ -213,12 +213,31 @@ function advectInk() {
       const sy = Math.round(hy - vy * 0.5);
 
       const dstI = (hy * hw + hx) * 4;
+      const curI = dstI; // current (un-advected) pixel at this position
+
       if (sx >= 0 && sx < hw && sy >= 0 && sy < hh) {
-        const srcI  = (sy * hw + sx) * 4;
-        dst[dstI]   = src[srcI];
-        dst[dstI+1] = src[srcI+1];
-        dst[dstI+2] = src[srcI+2];
-        dst[dstI+3] = src[srcI+3];
+        const srcI   = (sy * hw + sx) * 4;
+        const srcA   = src[srcI + 3];
+        if (srcA > 4) {
+          // Source carries ink — advect it here
+          dst[dstI]   = src[srcI];
+          dst[dstI+1] = src[srcI+1];
+          dst[dstI+2] = src[srcI+2];
+          dst[dstI+3] = srcA;
+        } else {
+          // Source is transparent (background) — keep the ink already at this
+          // destination rather than letting the background flow over it
+          dst[dstI]   = src[curI];
+          dst[dstI+1] = src[curI+1];
+          dst[dstI+2] = src[curI+2];
+          dst[dstI+3] = src[curI+3];
+        }
+      } else {
+        // Backward trace went out of bounds — keep current pixel
+        dst[dstI]   = src[curI];
+        dst[dstI+1] = src[curI+1];
+        dst[dstI+2] = src[curI+2];
+        dst[dstI+3] = src[curI+3];
       }
     }
   }
@@ -323,6 +342,7 @@ function onPointerDown(e) {
     distFromStart: 0,
     isDrag: false,
     hue,
+    pointerType: e.pointerType,
   };
 }
 
@@ -353,10 +373,11 @@ function onPointerUp(e) {
   e.preventDefault();
   const ptr = ptrs[e.pointerId];
   if (ptr && !ptr.isDrag) {
-    // Tap: radius grows with hold duration
+    // Tap: radius grows with hold duration; mouse clicks get 2× size
     const holdMs    = performance.now() - ptr.downMs;
     const t         = Math.min(1, holdMs / DROP_HOLD_MS);
-    const maxRadius = DROP_MIN_R + (DROP_MAX_R - DROP_MIN_R) * t;
+    const sizeScale = ptr.pointerType === 'mouse' ? 2 : 1;
+    const maxRadius = (DROP_MIN_R + (DROP_MAX_R - DROP_MIN_R) * t) * sizeScale;
 
     // Inject velocity first so existing ink begins moving before the bloom bakes
     injectDropVelocity(ptr.x, ptr.y, maxRadius);
