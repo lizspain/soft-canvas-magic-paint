@@ -144,8 +144,7 @@ body[data-mode="ink"] #statusLabel {
   padding: 16px 20px;
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
-  /* Prevent clicks on the card from reaching the dismiss handler */
-  pointer-events: auto;
+  /* Inherits pointer-events from parent: none when hidden, auto when .visible */
 }
 
 .mode-btn {
