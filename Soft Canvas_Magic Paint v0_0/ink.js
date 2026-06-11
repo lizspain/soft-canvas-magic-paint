@@ -6,29 +6,38 @@
 
    SIMULATION APPROACH — velocity field + semi-Lagrangian advection:
      • velX / velY  — Float32Array grids, 1 cell per CELL px
-     • inkCanvas    — full-res permanent ink layer
+     • inkCanvas    — permanent baked rings (advected by velocity)
      • advCanvas    — half-res scratch buffer for advection
+     • livingDrops  — drops still growing, drawn fresh each frame
 
-   NOTE: Advection runs at HALF resolution (advCanvas) so the inner
-   pixel loop stays under ~10 ms on mid-range devices. The 2× upscale
-   back to full-res naturally smooths the fluid motion — no extra blur
-   pass needed. Advection is skipped entirely when max velocity falls
-   below VEL_THRESHOLD (which happens ~0.5 s after each interaction).
+   NOTE: Advection runs at HALF resolution so the JS pixel loop
+   stays under ~10 ms on mid-range devices. The 2× upscale back
+   naturally smooths fluid motion. Advection is skipped when all
+   velocities fall below VEL_THRESHOLD (~0.5 s after interaction).
 
    TAP  (< TAP_THRESHOLD px movement):
-     – Inject outward radial velocity burst into the field so existing
-       ink is pushed away before the new drop colour arrives.
-     – Queue an animated bloom that grows over BLOOM_DURATION ms, then
-       bakes permanently into inkCanvas.
-     – Drop radius scales 30–60 px with hold duration.
+     – Bake any living drops NEAR this tap into inkCanvas, then
+       inject a strong outward velocity burst that pushes those
+       baked rings further out while the new bloom appears.
+     – Animate a growing bloom (BLOOM_DURATION ms), then move it
+       to livingDrops where it keeps growing asymptotically.
+     – Drop radius: 30–60 px with hold duration, 2× for mouse.
 
    DRAG (≥ TAP_THRESHOLD px movement):
-     – Inject directional gaussian velocity into the field only.
-     – Does NOT add colour — moves what is already there.
+     – Inject gaussian directional velocity only — no colour added.
+
+   LIVING DROPS grow by up to GROWTH_RANGE px over ~GROWTH_TAU ms
+   (asymptotic). They are drawn on the main canvas each frame
+   (oldest first so newest is always on top). When a new tap lands
+   nearby they bake to inkCanvas and the velocity field pushes
+   them outward, creating nested coloured rings.
+
+   ZONE-AWARE ADVECTION: within live/baked drop zones, advection
+   can create holes so baked rings actually move outward. Outside
+   zones the "preserve current" rule prevents drag from erasing ink.
 
    COLOUR CYCLE: red → orange → yellow → green → blue → purple,
    advances when all fingers lift, resets on mode switch.
-   Ink is permanent — no fade. clearInk() wipes everything.
    ============================================================ */
 
 'use strict';
@@ -58,7 +67,11 @@ const DROP_MIN_R     = 30;     // px minimum bloom radius
 const DROP_MAX_R     = 60;     // px maximum bloom radius (full hold)
 const DROP_HOLD_MS   = 1200;   // ms to reach DROP_MAX_R
 const BLOOM_DURATION = 800;    // ms for bloom grow animation
-const DROP_VEL_STR   = 14;     // outward velocity magnitude on drop
+const GROWTH_RANGE   = 150;    // max additional px of radius over lifetime
+const GROWTH_TAU     = 10000;  // ms — time constant for asymptotic growth
+const BAKE_RANGE     = 120;    // px — bake living drops within this extra radius of new tap
+const BAKE_ZONE_TTL  = 1400;   // ms — how long a baked zone stays permeable to advection
+const DROP_VEL_STR   = 20;     // outward velocity magnitude on drop/tap
 const DRAG_SIGMA_PX  = 60;     // gaussian sigma for drag influence
 const DRAG_VEL_MAX   = 14;     // max injected drag velocity per frame
 const VEL_DECAY      = 0.92;   // velocity multiplier per frame
@@ -94,9 +107,22 @@ let anyVel     = false;
 // Animated blooms: { x, y, hue, maxRadius, startMs }
 const blooms = [];
 
-// Active pointers: { x, y, startX, startY, prevX, prevY,
-//                    downMs, distFromStart, isDrag, hue }
+// Living drops — grow after bloom completes: oldest first (drawn in order → z-order)
+// { x, y, hue, initialRadius, currentRadius, growthStartMs }
+const livingDrops = [];
+
+// Baked zones — recently-baked drop areas, kept permeable so velocity pushes rings out
+// { cx, cy, radius, expiresAt }
+const bakedZones = [];
+
+// Active pointers: { x, y, startX, startY, downMs, distFromStart, isDrag, hue, pointerType }
 const ptrs = {};
+
+// ── Growth function ───────────────────────────────────────────
+function growthRadius(drop, now) {
+  const age = now - drop.growthStartMs;
+  return drop.initialRadius + GROWTH_RANGE * (1 - Math.exp(-age / GROWTH_TAU));
+}
 
 // ── Buffer resize (preserves ink across canvas resize) ─────────
 function resizeBuffers() {
@@ -129,9 +155,10 @@ function sampleVel(field, gx, gy) {
        + get(x0,y1)*(1-tx)*ty     + get(x1,y1)*tx*ty;
 }
 
-// ── Velocity injection: tap drop ──────────────────────────────
-function injectDropVelocity(cx, cy, radius) {
-  const r = radius + 20;
+// ── Velocity injection: tap drop ─────────────────────────────
+// Extended range (2× bloomRadius) so the burst reaches existing rings.
+function injectDropVelocity(cx, cy, bloomRadius) {
+  const r = bloomRadius * 2 + 20;
   for (let gy = 0; gy < velH; gy++) {
     for (let gx = 0; gx < velW; gx++) {
       const wx = gx * CELL + CELL * 0.5;
@@ -186,13 +213,44 @@ function injectDragVelocity(fromX, fromY, toX, toY, speed) {
   anyVel = true;
 }
 
+// ── Zone mask: build a grid-resolution bitmap of permeable areas ─
+// Inside a zone, advection may create holes (ink can move outward).
+// Outside, "preserve current" prevents drag from erasing ink.
+function buildZoneMask(now) {
+  // Expire stale baked zones
+  for (let i = bakedZones.length - 1; i >= 0; i--) {
+    if (now > bakedZones[i].expiresAt) bakedZones.splice(i, 1);
+  }
+
+  const allZones = livingDrops.map(d => ({ cx: d.x, cy: d.y, r: d.currentRadius }))
+    .concat(bakedZones.map(z => ({ cx: z.cx, cy: z.cy, r: z.radius })));
+
+  if (allZones.length === 0) return null;
+
+  const mask = new Uint8Array(velW * velH);
+  for (const z of allZones) {
+    const gxC = z.cx / CELL, gyC = z.cy / CELL;
+    const gR  = (z.r + CELL * 2) / CELL;
+    const gxMin = Math.max(0,        Math.floor(gxC - gR));
+    const gyMin = Math.max(0,        Math.floor(gyC - gR));
+    const gxMax = Math.min(velW - 1, Math.ceil(gxC  + gR));
+    const gyMax = Math.min(velH - 1, Math.ceil(gyC  + gR));
+    for (let gy = gyMin; gy <= gyMax; gy++) {
+      for (let gx = gxMin; gx <= gxMax; gx++) {
+        const ddx = gx - gxC, ddy = gy - gyC;
+        if (ddx * ddx + ddy * ddy < gR * gR) mask[gy * velW + gx] = 1;
+      }
+    }
+  }
+  return mask;
+}
+
 // ── Semi-Lagrangian advection at half resolution ───────────────
-// (See file header for performance rationale.)
-function advectInk() {
+// (See file header for performance and zone-rule rationale.)
+function advectInk(zoneMask) {
   const hw = advCanvas.width;
   const hh = advCanvas.height;
 
-  // Downsample inkCanvas → advCanvas (half-res)
   advCtx.clearRect(0, 0, hw, hh);
   advCtx.drawImage(inkCanvas, 0, 0, hw, hh);
 
@@ -202,38 +260,39 @@ function advectInk() {
 
   for (let hy = 0; hy < hh; hy++) {
     for (let hx = 0; hx < hw; hx++) {
-      // Map half-res → full-res → velocity grid
       const fx = hx * 2 + 1;
       const fy = hy * 2 + 1;
       const vx = sampleVel(velX, fx / CELL, fy / CELL);
       const vy = sampleVel(velY, fx / CELL, fy / CELL);
 
-      // Backward trace in half-res space (nearest-neighbour)
       const sx = Math.round(hx - vx * 0.5);
       const sy = Math.round(hy - vy * 0.5);
 
       const dstI = (hy * hw + hx) * 4;
-      const curI = dstI; // current (un-advected) pixel at this position
+      const curI = dstI;
+
+      // Is this pixel inside a permeable zone?
+      const gxI   = Math.max(0, Math.min(velW - 1, Math.floor(fx / CELL)));
+      const gyI   = Math.max(0, Math.min(velH - 1, Math.floor(fy / CELL)));
+      const inZone = zoneMask ? zoneMask[gyI * velW + gxI] === 1 : false;
 
       if (sx >= 0 && sx < hw && sy >= 0 && sy < hh) {
-        const srcI   = (sy * hw + sx) * 4;
-        const srcA   = src[srcI + 3];
-        if (srcA > 4) {
-          // Source carries ink — advect it here
+        const srcI = (sy * hw + sx) * 4;
+        const srcA = src[srcI + 3];
+        if (srcA > 4 || inZone) {
+          // Source has ink, OR we're in a drop zone (holes allowed for ring motion)
           dst[dstI]   = src[srcI];
           dst[dstI+1] = src[srcI+1];
           dst[dstI+2] = src[srcI+2];
           dst[dstI+3] = srcA;
         } else {
-          // Source is transparent (background) — keep the ink already at this
-          // destination rather than letting the background flow over it
+          // Outside zone, transparent source — preserve existing ink (no drag erasure)
           dst[dstI]   = src[curI];
           dst[dstI+1] = src[curI+1];
           dst[dstI+2] = src[curI+2];
           dst[dstI+3] = src[curI+3];
         }
       } else {
-        // Backward trace went out of bounds — keep current pixel
         dst[dstI]   = src[curI];
         dst[dstI+1] = src[curI+1];
         dst[dstI+2] = src[curI+2];
@@ -242,7 +301,6 @@ function advectInk() {
     }
   }
 
-  // Write result → scale back up to full inkCanvas
   advCtx.putImageData(new ImageData(dst, hw, hh), 0, 0);
   inkCtx.clearRect(0, 0, canvas.width, canvas.height);
   inkCtx.drawImage(advCanvas, 0, 0, canvas.width, canvas.height);
@@ -278,7 +336,12 @@ function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
 function tick() {
   const now = performance.now();
 
-  // 1 — Decay velocity; advect only if significant velocity remains
+  // 1 — Update living drop radii (before zone mask so sizes are current)
+  for (const d of livingDrops) {
+    d.currentRadius = growthRadius(d, now);
+  }
+
+  // 2 — Decay velocity; build zone mask; advect inkCanvas
   if (anyVel) {
     let maxV = 0;
     for (let i = 0; i < velX.length; i++) {
@@ -289,18 +352,24 @@ function tick() {
       if (ay > maxV) maxV = ay;
     }
     if (maxV > VEL_THRESHOLD) {
-      advectInk();
+      advectInk(buildZoneMask(now));
     } else {
       anyVel = false;
     }
   }
 
-  // 2 — Composite: milk background then permanent ink
+  // 3 — Composite: milk → baked rings → living drops (oldest first) → blooms
   ctx.fillStyle = MILK_BG;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
+
   if (hasInk) ctx.drawImage(inkCanvas, 0, 0);
 
-  // 3 — Animate active blooms; bake when complete
+  // Living drops: oldest drawn first so newest is on top
+  for (const d of livingDrops) {
+    paintBloom(ctx, d.x, d.y, d.hue, d.currentRadius);
+  }
+
+  // Active bloom animations (on top of everything)
   let bi = 0;
   while (bi < blooms.length) {
     const b = blooms[bi];
@@ -308,13 +377,15 @@ function tick() {
     const r = DROP_MIN_R + (b.maxRadius - DROP_MIN_R) * easeOutCubic(t);
 
     if (t >= 1) {
-      // Bake final bloom permanently into inkCanvas
-      paintBloom(inkCtx, b.x, b.y, b.hue, b.maxRadius);
-      hasInk = true;
+      // Bloom complete → add to livingDrops as a growing drop (not baked yet)
+      livingDrops.push({
+        x: b.x, y: b.y, hue: b.hue,
+        initialRadius: b.maxRadius,
+        currentRadius: b.maxRadius,
+        growthStartMs: now,
+      });
       blooms.splice(bi, 1);
-      // Do not increment bi — next item shifts into this index
     } else {
-      // Draw growing bloom on main canvas (not yet permanent)
       paintBloom(ctx, b.x, b.y, b.hue, r);
       bi++;
     }
@@ -373,13 +444,38 @@ function onPointerUp(e) {
   e.preventDefault();
   const ptr = ptrs[e.pointerId];
   if (ptr && !ptr.isDrag) {
-    // Tap: radius grows with hold duration; mouse clicks get 2× size
     const holdMs    = performance.now() - ptr.downMs;
     const t         = Math.min(1, holdMs / DROP_HOLD_MS);
     const sizeScale = ptr.pointerType === 'mouse' ? 2 : 1;
     const maxRadius = (DROP_MIN_R + (DROP_MAX_R - DROP_MIN_R) * t) * sizeScale;
 
-    // Inject velocity first so existing ink begins moving before the bloom bakes
+    // Bake any living drops overlapping the new tap into inkCanvas (oldest first so
+    // newest paints on top), then push them outward with a velocity burst so the new
+    // colour appears in the centre and old colours form rings around it.
+    const influenceR = maxRadius + BAKE_RANGE;
+    const toBake = [], toKeep = [];
+    for (const d of livingDrops) {
+      const ddx = ptr.x - d.x, ddy = ptr.y - d.y;
+      if (Math.sqrt(ddx*ddx + ddy*ddy) < influenceR + d.currentRadius) {
+        toBake.push(d);
+      } else {
+        toKeep.push(d);
+      }
+    }
+    for (const d of toBake) {
+      paintBloom(inkCtx, d.x, d.y, d.hue, d.currentRadius);
+      // Register a baked zone so velocity can push this ring outward
+      bakedZones.push({
+        cx: d.x, cy: d.y,
+        radius: d.currentRadius + maxRadius + 20,
+        expiresAt: performance.now() + BAKE_ZONE_TTL,
+      });
+    }
+    if (toBake.length > 0) hasInk = true;
+    livingDrops.length = 0;
+    toKeep.forEach(d => livingDrops.push(d));
+
+    // Velocity burst — pushes baked rings outward before new bloom fills centre
     injectDropVelocity(ptr.x, ptr.y, maxRadius);
     blooms.push({ x: ptr.x, y: ptr.y, hue: ptr.hue, maxRadius, startMs: performance.now() });
   }
@@ -397,7 +493,9 @@ function clearInk() {
   inkCtx.clearRect(0, 0, inkCanvas.width, inkCanvas.height);
   velX.fill(0);
   velY.fill(0);
-  blooms.length = 0;
+  blooms.length      = 0;
+  livingDrops.length = 0;
+  bakedZones.length  = 0;
   hasInk = false;
   anyVel = false;
 }
@@ -411,7 +509,9 @@ function onClearBtn() {
 function start() {
   colorIndex = 0;
   for (const id in ptrs) delete ptrs[id];
-  blooms.length = 0;
+  blooms.length      = 0;
+  livingDrops.length = 0;
+  bakedZones.length  = 0;
 
   resizeBuffers();
   clearInk();
@@ -442,7 +542,10 @@ function stop() {
 }
 
 function isEmpty() {
-  return !hasInk && blooms.length === 0 && Object.keys(ptrs).length === 0;
+  return !hasInk &&
+         blooms.length      === 0 &&
+         livingDrops.length === 0 &&
+         Object.keys(ptrs).length === 0;
 }
 
 window.InkEffect = { start, stop, isEmpty, clearInk };
