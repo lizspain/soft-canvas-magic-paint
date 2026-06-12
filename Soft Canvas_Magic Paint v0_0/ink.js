@@ -67,11 +67,11 @@ const DROP_MIN_R     = 30;     // px minimum bloom radius
 const DROP_MAX_R     = 60;     // px maximum bloom radius (full hold)
 const DROP_HOLD_MS   = 1200;   // ms to reach DROP_MAX_R
 const BLOOM_DURATION = 800;    // ms for bloom grow animation
-const GROWTH_RATE    = 3;      // px/s — unbounded linear growth after bloom
+const GROWTH_RATE    = 8;      // px/s — unbounded linear growth after bloom
 const BAKE_RANGE     = 120;    // px — bake living drops within this extra radius of new tap
 const BAKE_ZONE_TTL  = 1400;   // ms — how long a baked zone stays permeable to advection
 const DROP_VEL_STR   = 20;     // outward velocity magnitude on drop/tap
-const DRAG_SIGMA_PX  = 60;     // gaussian sigma for drag influence
+const DRAG_SIGMA_PX  = 4;      // gaussian sigma for drag influence (thin stylus)
 const DRAG_VEL_MAX   = 14;     // max injected drag velocity per frame
 const VEL_DECAY      = 0.92;   // velocity multiplier per frame
 const VEL_THRESHOLD  = 0.05;   // skip advection below this max velocity
@@ -463,7 +463,6 @@ function onPointerUp(e) {
     }
     for (const d of toBake) {
       paintBloom(inkCtx, d.x, d.y, d.hue, d.currentRadius);
-      // Register a baked zone so velocity can push this ring outward
       bakedZones.push({
         cx: d.x, cy: d.y,
         radius: d.currentRadius + maxRadius + 20,
@@ -473,6 +472,23 @@ function onPointerUp(e) {
     if (toBake.length > 0) hasInk = true;
     livingDrops.length = 0;
     toKeep.forEach(d => livingDrops.push(d));
+
+    // Erase the new bloom's footprint so it appears on clean milk — no overlap.
+    // Existing ink outside this circle gets pushed outward by the velocity burst below.
+    inkCtx.save();
+    inkCtx.globalCompositeOperation = 'destination-out';
+    inkCtx.beginPath();
+    inkCtx.arc(ptr.x, ptr.y, maxRadius, 0, Math.PI * 2);
+    inkCtx.fillStyle = '#000';
+    inkCtx.fill();
+    inkCtx.restore();
+
+    // Always open a permeable zone here so pre-existing baked ink can be displaced
+    bakedZones.push({
+      cx: ptr.x, cy: ptr.y,
+      radius: maxRadius * 2 + BAKE_RANGE,
+      expiresAt: performance.now() + BAKE_ZONE_TTL,
+    });
 
     // Velocity burst — pushes baked rings outward before new bloom fills centre
     injectDropVelocity(ptr.x, ptr.y, maxRadius);
