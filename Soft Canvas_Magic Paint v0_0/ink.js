@@ -340,7 +340,43 @@ function tick() {
     d.currentRadius = growthRadius(d, now);
   }
 
-  // 2 — Decay velocity; build zone mask; advect inkCanvas
+  // 1b — Detect overlapping living drops: bake the older one so the newer displaces it.
+  // Same mechanic as a tap: bake → erase newer's footprint → velocity burst.
+  {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      outer: for (let j = 1; j < livingDrops.length; j++) {
+        const newer = livingDrops[j];
+        for (let i = 0; i < j; i++) {
+          const older = livingDrops[i];
+          const ddx = newer.x - older.x, ddy = newer.y - older.y;
+          if (Math.sqrt(ddx*ddx + ddy*ddy) < newer.currentRadius + older.currentRadius) {
+            paintBloom(inkCtx, older.x, older.y, older.hue, older.currentRadius);
+            inkCtx.save();
+            inkCtx.globalCompositeOperation = 'destination-out';
+            inkCtx.beginPath();
+            inkCtx.arc(newer.x, newer.y, newer.currentRadius, 0, Math.PI * 2);
+            inkCtx.fillStyle = '#000';
+            inkCtx.fill();
+            inkCtx.restore();
+            bakedZones.push({
+              cx: older.x, cy: older.y,
+              radius: older.currentRadius + newer.currentRadius + 20,
+              expiresAt: now + BAKE_ZONE_TTL,
+            });
+            injectDropVelocity(newer.x, newer.y, newer.currentRadius);
+            hasInk = true;
+            livingDrops.splice(i, 1);
+            changed = true;
+            break outer;
+          }
+        }
+      }
+    }
+  }
+
+  // 2 — Decay velocity; build zone mask; advect inkCanvas; move living drops
   if (anyVel) {
     let maxV = 0;
     for (let i = 0; i < velX.length; i++) {
@@ -352,6 +388,11 @@ function tick() {
     }
     if (maxV > VEL_THRESHOLD) {
       advectInk(buildZoneMask(now));
+      // Drag and velocity bursts move living drops — sample field at each drop centre
+      for (const d of livingDrops) {
+        d.x += sampleVel(velX, d.x / CELL, d.y / CELL);
+        d.y += sampleVel(velY, d.x / CELL, d.y / CELL);
+      }
     } else {
       anyVel = false;
     }
